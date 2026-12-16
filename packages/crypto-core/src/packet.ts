@@ -11,7 +11,7 @@
  */
 import { concat, kdfMessage, wipe, assertLength, KEY_LEN } from "./kdf.js";
 
-const subtle = globalThis.crypto.subtle;
+const subtle = (globalThis as unknown as { crypto: { subtle: any } }).crypto.subtle;
 
 export const PACKET_VERSION = 0x01;
 export const PACKET_TYPE_MESSAGE = 0x01;
@@ -106,7 +106,8 @@ export function buildAssociatedData(sessionAd: Uint8Array, headerBytes: Uint8Arr
   new DataView(prefix.buffer).setUint32(0, sessionAd.length, false);
   return concat(prefix, sessionAd, headerBytes);
 }
-
+type BufferSource = ArrayBufferView | ArrayBuffer;
+type CryptoKey = any;
 async function importAesKey(rawKey: Uint8Array, usage: "encrypt" | "decrypt"): Promise<CryptoKey> {
   return subtle.importKey("raw", rawKey as BufferSource, { name: "AES-GCM" }, false, [usage]);
 }
@@ -121,7 +122,15 @@ export async function sealMessage(
   if (plaintext.length > MAX_PLAINTEXT_BYTES) throw new RangeError("plaintext too large");
   const aeadKey = await kdfMessage(messageKey);
   try {
-    const nonce = globalThis.crypto.getRandomValues(new Uint8Array(NONCE_LEN));
+    const crypto = (
+  globalThis as unknown as {
+    crypto: {
+      subtle: any;
+      getRandomValues: <T extends ArrayBufferView>(array: T) => T;
+    };
+  }
+).crypto;
+    const nonce = crypto.getRandomValues(new Uint8Array(NONCE_LEN));
     const key = await importAesKey(aeadKey, "encrypt");
     const ct = await subtle.encrypt(
       { name: "AES-GCM", iv: nonce as BufferSource, additionalData: associatedData as BufferSource, tagLength: TAG_LEN * 8 },
