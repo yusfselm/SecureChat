@@ -8,3 +8,5 @@ export * from "./identity.ts";
 export * from "./transcript.ts";
 
 // C – ratchet and packets
+export * from "./kdf.ts";
+export * from "./ratchet.ts";
