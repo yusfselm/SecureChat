@@ -2,7 +2,7 @@
  * Owner: C
  * Spec: PDF §7 "Key management", Signal Double Ratchet spec §3 (KDF_RK, KDF_CK)
  */
-const subtle = globalThis.crypto.subtle;
+const subtle = (globalThis as unknown as { crypto: { subtle: any } }).crypto.subtle;
 const utf8 = new TextEncoder();
 
 export const KEY_LEN = 32;
@@ -42,20 +42,57 @@ export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 export function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
+const BASE64_ALPHABET =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 export function toBase64(bytes: Uint8Array): string {
-  let s = "";
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s);
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const hasB1 = i + 1 < bytes.length;
+    const hasB2 = i + 2 < bytes.length;
+
+    const b0 = bytes[i] ?? 0;
+    const b1 = bytes[i + 1] ?? 0;
+    const b2 = bytes[i + 2] ?? 0;
+
+    const triplet = (b0 << 16) | (b1 << 8) | b2;
+
+    out += BASE64_ALPHABET[(triplet >> 18) & 0x3f];
+    out += BASE64_ALPHABET[(triplet >> 12) & 0x3f];
+    out += hasB1 ? BASE64_ALPHABET[(triplet >> 6) & 0x3f] : "=";
+    out += hasB2 ? BASE64_ALPHABET[triplet & 0x3f] : "=";
+  }
+  return out;
 }
 
 export function fromBase64(text: string): Uint8Array {
-  if (typeof text !== "string" || text.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(text)) {
+  if (
+    typeof text !== "string" ||
+    text.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]*={0,2}$/.test(text)
+  ) {
     throw new TypeError("invalid base64");
   }
-  const bin = atob(text);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+
+  if (text.length === 0) return new Uint8Array(0);
+
+  const padding = text.endsWith("==") ? 2 : text.endsWith("=") ? 1 : 0;
+  const out = new Uint8Array((text.length / 4) * 3 - padding);
+
+  let outIdx = 0;
+  for (let i = 0; i < text.length; i += 4) {
+    const c0 = BASE64_ALPHABET.indexOf(text[i] ?? "");
+    const c1 = BASE64_ALPHABET.indexOf(text[i + 1] ?? "");
+    const c2 = text[i + 2] === "=" ? 0 : BASE64_ALPHABET.indexOf(text[i + 2] ?? "");
+    const c3 = text[i + 3] === "=" ? 0 : BASE64_ALPHABET.indexOf(text[i + 3] ?? "");
+
+    const triplet = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+
+    out[outIdx++] = (triplet >> 16) & 0xff;
+    if (text[i + 2] !== "=") out[outIdx++] = (triplet >> 8) & 0xff;
+    if (text[i + 3] !== "=") out[outIdx++] = triplet & 0xff;
+  }
+
   return out;
 }
 
@@ -68,7 +105,7 @@ export function assertLength(name: string, bytes: Uint8Array, length: number): v
 /* ------------------------------------------------------------------ */
 /* Primitives                                                          */
 /* ------------------------------------------------------------------ */
-
+type BufferSource = ArrayBufferView | ArrayBuffer;
 async function hkdf(ikm: Uint8Array, salt: Uint8Array, info: Uint8Array, lengthBytes: number): Promise<Uint8Array> {
   const key = await subtle.importKey("raw", ikm as BufferSource, "HKDF", false, ["deriveBits"]);
   const bits = await subtle.deriveBits(
