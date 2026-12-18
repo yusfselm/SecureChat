@@ -6,6 +6,7 @@ export * from "./constants.ts";
 export * from "./encoding.ts";
 export * from "./identity.ts";
 export * from "./transcript.ts";
+export * from "./handshake.ts";
 
 // C – ratchet and packets
 export * from "./kdf.ts";
