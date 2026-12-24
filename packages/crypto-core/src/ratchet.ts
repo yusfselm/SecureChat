@@ -184,6 +184,7 @@ async function decryptStep(s: RatchetState, packet: Uint8Array): Promise<Uint8Ar
   // New ratchet key from the peer (or first message received by responder): take a DH step.
   if (!s.dhr || !bytesEqual(header.dhPublic, s.dhr)) {
     if (header.n !== 0) throw new StateError("out-of-order message not supported");
+    if (header.pn !== s.nr) throw new StateError("unexpected previous chain length"); // <-- NEW line
     await dhRatchetStep(s, header.dhPublic);
   }
 
