@@ -1,16 +1,14 @@
 import {
   DoubleRatchet,
-  MAX_SKIP,
   ReplayError,
   StateError,
-  TooManySkippedError,
   generateKeyPair,
   generateStateKey,
   openState,
   sealState,
 } from "../src/ratchet.ts";
 import { AuthenticationError, PacketFormatError } from "../src/packet.ts";
-import { bytesEqual } from "../src/kdf.ts";
+import { bytesEqual, toBase64 } from "../src/kdf.ts";
 
 const webCrypto = (
   globalThis as unknown as {
@@ -122,8 +120,10 @@ describe("basic conversation", () => {
     assert.equal(await send(alice, bob, "hi bob"), "hi bob");
   });
 
-  it("responder can send first", async () => {
+  it("responder cannot send before receiving the first message", async () => {
     const { alice, bob } = await makePair();
+    await assert.rejects(bob.encrypt(enc("too early")), StateError);
+    assert.equal(await send(alice, bob, "hi bob"), "hi bob");
     assert.equal(await send(bob, alice, "hi alice"), "hi alice");
     assert.equal(await send(alice, bob, "hi again"), "hi again");
   });
@@ -211,45 +211,47 @@ describe("basic conversation", () => {
   });
 });
 
-describe("out-of-order and lost messages", () => {
-  it("decrypts messages delivered in reverse order within a chain", async () => {
-    const { alice, bob } = await makePair();
-    const packets: Uint8Array[] = [];
-    for (let i = 0; i < 5; i++) packets.push(await alice.encrypt(enc(`m${i}`)));
-    for (const i of [4, 2, 0, 3, 1]) assert.equal(dec(await bob.decrypt(packets[i]!)), `m${i}`);
-  });
-
-  it("handles a late message from the previous chain after a DH ratchet", async () => {
+describe("out-of-order and lost messages (rejected)", () => {
+  it("rejects messages delivered out of order within a chain", async () => {
     const { alice, bob } = await makePair();
     const m0 = await alice.encrypt(enc("m0"));
     const m1 = await alice.encrypt(enc("m1"));
-    const m2 = await alice.encrypt(enc("m2"));
-    await bob.decrypt(m0);
-    // m1 is delayed. Bob replies, Alice answers on a new chain.
-    await alice.decrypt(await bob.encrypt(enc("reply")));
-    const n0 = await alice.encrypt(enc("new chain"));
-    assert.equal(dec(await bob.decrypt(n0)), "new chain");
-    assert.equal(dec(await bob.decrypt(m2)), "m2");
+    await assert.rejects(bob.decrypt(m1), StateError);
+    assert.equal(dec(await bob.decrypt(m0)), "m0");
     assert.equal(dec(await bob.decrypt(m1)), "m1");
   });
 
-  it("copes with lost messages (gaps)", async () => {
+  it("rejects lost-message gaps", async () => {
     const { alice, bob } = await makePair();
     await alice.encrypt(enc("lost 0"));
     await alice.encrypt(enc("lost 1"));
     const m2 = await alice.encrypt(enc("m2"));
-    assert.equal(dec(await bob.decrypt(m2)), "m2");
+    await assert.rejects(bob.decrypt(m2), StateError);
   });
 
-  it("rejects a jump larger than MAX_SKIP and keeps the state unchanged", async () => {
+  it("rejects a new ratchet key with n !== 0", async () => {
     const { alice, bob } = await makePair();
-    for (let i = 0; i < MAX_SKIP + 1; i++) await alice.encrypt(enc("dropped"));
-    const far = await alice.encrypt(enc("too far"));
-    await assert.rejects(bob.decrypt(far), TooManySkippedError);
-    // Exactly MAX_SKIP skipped is still allowed.
-    const { alice: a2, bob: b2 } = await makePair();
-    for (let i = 0; i < MAX_SKIP; i++) await a2.encrypt(enc("dropped"));
-    assert.equal(dec(await b2.decrypt(await a2.encrypt(enc("ok")))), "ok");
+    await bob.decrypt(await alice.encrypt(enc("m0")));
+    await alice.decrypt(await bob.encrypt(enc("reply")));
+    await alice.encrypt(enc("n0"));
+    const n1 = await alice.encrypt(enc("n1"));
+    await assert.rejects(bob.decrypt(n1), StateError);
+  });
+
+  it("rejects a new ratchet key when pn does not match nr and keeps state unchanged", async () => {
+    const { alice, bob } = await makePair();
+    const m0 = await alice.encrypt(enc("m0"));
+    const m1 = await alice.encrypt(enc("m1"));
+    await bob.decrypt(m0);
+    // m1 has not arrived yet (bob.nr === 1), while Alice sends on a new chain with pn === 2.
+    await alice.decrypt(await bob.encrypt(enc("reply")));
+    const n0 = await alice.encrypt(enc("new chain"));
+    const before = JSON.stringify(await bob.snapshot());
+    await assert.rejects(bob.decrypt(n0), StateError);
+    assert.equal(JSON.stringify(await bob.snapshot()), before);
+    // Once m1 arrives, bob.nr becomes 2 and n0 succeeds.
+    assert.equal(dec(await bob.decrypt(m1)), "m1");
+    assert.equal(dec(await bob.decrypt(n0)), "new chain");
   });
 });
 
@@ -261,14 +263,14 @@ describe("replay and forgery", () => {
     await assert.rejects(bob.decrypt(p), ReplayError);
   });
 
-  it("rejects a replayed packet that was delivered out of order", async () => {
+  it("rejects replayed packets in the current chain", async () => {
     const { alice, bob } = await makePair();
     const p0 = await alice.encrypt(enc("0"));
     const p1 = await alice.encrypt(enc("1"));
-    await bob.decrypt(p1);
     await bob.decrypt(p0);
-    await assert.rejects(bob.decrypt(p0));
-    await assert.rejects(bob.decrypt(p1));
+    await bob.decrypt(p1);
+    await assert.rejects(bob.decrypt(p0), ReplayError);
+    await assert.rejects(bob.decrypt(p1), ReplayError);
   });
 
   it("rejects a replay from an older chain after several ratchet steps", async () => {
@@ -319,17 +321,6 @@ describe("commit-after-authentication", () => {
 
     assert.equal(dec(await bob.decrypt(good)), "real");
   });
-
-  it("a forged packet cannot burn a saved out-of-order key", async () => {
-    const { alice, bob } = await makePair();
-    const p0 = await alice.encrypt(enc("zero"));
-    const p1 = await alice.encrypt(enc("one"));
-    await bob.decrypt(p1); // p0's key is now saved
-    const forged = p0.slice();
-    forged[60] = (forged[60] ?? 0) ^ 0xff;
-    await assert.rejects(bob.decrypt(forged), AuthenticationError);
-    assert.equal(dec(await bob.decrypt(p0)), "zero");
-  });
 });
 
 describe("concurrency", () => {
@@ -345,12 +336,12 @@ describe("concurrency", () => {
     assert.deepEqual(texts, Array.from({ length: 25 }, (_, i) => `c${i}`));
   });
 
-  it("serialises overlapping decrypt calls even when packets arrive out of order", async () => {
+  it("serialises overlapping decrypt calls in order", async () => {
     const { alice, bob } = await makePair();
     const packets: Uint8Array[] = [];
     for (let i = 0; i < 10; i++) packets.push(await alice.encrypt(enc(`d${i}`)));
-    const results = await Promise.all([...packets].reverse().map((p) => bob.decrypt(p)));
-    assert.deepEqual(results.map(dec), Array.from({ length: 10 }, (_, i) => `d${9 - i}`));
+    const results = await Promise.all(packets.map((p) => bob.decrypt(p)));
+    assert.deepEqual(results.map(dec), Array.from({ length: 10 }, (_, i) => `d${i}`));
   });
 });
 
@@ -364,18 +355,10 @@ describe("snapshot, restore and sealed storage", () => {
     assert.equal(await send(bobAgain, alice, "4"), "4");
   });
 
-  it("keeps saved out-of-order keys across a restore", async () => {
-    const { alice, bob } = await makePair();
-    const p0 = await alice.encrypt(enc("zero"));
-    const p1 = await alice.encrypt(enc("one"));
-    await bob.decrypt(p1);
-    const bobAgain = await DoubleRatchet.restore(await bob.snapshot());
-    assert.equal(dec(await bobAgain.decrypt(p0)), "zero");
-  });
-
   it("restore rejects structurally invalid snapshots", async () => {
     const { bob } = await makePair();
     const good = await bob.snapshot();
+    const otherPublic = toBase64((await generateKeyPair()).publicKey);
     const mutate = (f: (s: Record<string, unknown>) => void) => {
       const copy = JSON.parse(JSON.stringify(good)) as Record<string, unknown>;
       f(copy);
@@ -389,9 +372,7 @@ describe("snapshot, restore and sealed storage", () => {
       ["counter overflow", mutate((s) => (s.ns = 2 ** 32))],
       ["negative counter", mutate((s) => (s.nr = -1))],
       ["fractional counter", mutate((s) => (s.pn = 1.5))],
-      ["swapped public key", mutate((s) => (s.dhsPublic = good.dhr))],
-      ["bad skipped id", mutate((s) => (s.skipped = [["nope", good.rootKey]]))],
-      ["skipped not array", mutate((s) => (s.skipped = {}))],
+      ["swapped public key", mutate((s) => (s.dhsPublic = otherPublic))],
       ["empty ad", mutate((s) => (s.ad = ""))],
       ["invalid base64", mutate((s) => (s.dhr = "!!!!"))],
     ];
