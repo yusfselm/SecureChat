@@ -1,18 +1,18 @@
 /**
- * Owner: C
- * Spec: PDF §7 "Double Ratchet and message protection", §8 "Forward secrecy"
- *       Signal Double Ratchet spec §3 (classical, no header encryption, no out-of-order support)
+- Owner: C
+- Spec: PDF §7 "Double Ratchet and message protection", §8 "Forward secrecy"
+-       Signal Double Ratchet spec §3 (classical, no header encryption, no out-of-order support)
  *
- * TODO:
- *  - RatchetState: DHs, DHr, RK, CKs, CKr, Ns, Nr, PN (+ session metadata)
- *  - initInitiator(result: HandshakeResult) / initResponder(result: HandshakeResult)
- *  - encrypt(state, plaintext) -> EncryptedPacket       (uses packet.ts)
- *  - decrypt(state, packet) -> plaintext
- *      * work on a COPY of the state; commit only after successful authentication
- *      * DH ratchet step when a new ratchet public key arrives
- *      * reject replays, other sessions, unsupported out-of-order messages
- *  - Delete used message keys, obsolete chain keys and replaced DH private keys
- *  - exportStateSnapshot(state): for the forward-secrecy experiment ONLY (never logged/sent)
+- TODO:
+-  - RatchetState: DHs, DHr, RK, CKs, CKr, Ns, Nr, PN (+ session metadata)
+-  - initInitiator(result: HandshakeResult) / initResponder(result: HandshakeResult)
+-  - encrypt(state, plaintext) -> EncryptedPacket       (uses packet.ts)
+-  - decrypt(state, packet) -> plaintext
+-      * work on a COPY of the state; commit only after successful authentication
+-      * DH ratchet step when a new ratchet public key arrives
+-      * reject replays, other sessions, unsupported out-of-order messages
+-  - Delete used message keys, obsolete chain keys and replaced DH private keys
+-  - exportStateSnapshot(state): for the forward-secrecy experiment ONLY (never logged/sent)
  */
 import {
   KEY_LEN,
@@ -22,7 +22,6 @@ import {
   kdfChain,
   kdfRoot,
   toBase64,
-  toHex,
   wipe,
 } from "./kdf.js";
 import {
@@ -40,8 +39,6 @@ import {
 const subtle = (globalThis as unknown as { crypto: { subtle: any } }).crypto.subtle;
 const utf8 = new TextEncoder();
 
-export const MAX_SKIP = 100;
-export const MAX_STORED_SKIPPED = 1000;
 const MAX_AD_LEN = 256;
 const PKCS8_X25519_LEN = 48;
 
@@ -49,12 +46,6 @@ export class ReplayError extends Error {
   constructor(message = "message was already received") {
     super(message);
     this.name = "ReplayError";
-  }
-}
-export class TooManySkippedError extends Error {
-  constructor(message = "message skips too far ahead") {
-    super(message);
-    this.name = "TooManySkippedError";
   }
 }
 export class StateError extends Error {
@@ -111,13 +102,12 @@ async function publicKeyOf(privateKey: Uint8Array): Promise<Uint8Array> {
 interface RatchetState {
   rootKey: Uint8Array;
   dhs: X25519KeyPair; // our current ratchet key pair
-  dhr: Uint8Array; // peer's current ratchet public key
+  dhr: Uint8Array | null; // peer's current ratchet public key
   cks: Uint8Array | null; // sending chain key
   ckr: Uint8Array | null; // receiving chain key
   ns: number; // messages sent in the current sending chain
   nr: number; // messages received in the current receiving chain
   pn: number; // length of our previous sending chain
-  skipped: Map<string, Uint8Array>; // "<hex dhr>:<n>" -> message key, for out-of-order delivery
   ad: Uint8Array; // session associated data
 }
 
@@ -127,24 +117,19 @@ function cloneState(s: RatchetState): RatchetState {
   return {
     rootKey: copy(s.rootKey),
     dhs: { publicKey: copy(s.dhs.publicKey), privateKey: copy(s.dhs.privateKey) },
-    dhr: copy(s.dhr),
+    dhr: s.dhr && copy(s.dhr),
     cks: s.cks && copy(s.cks),
     ckr: s.ckr && copy(s.ckr),
     ns: s.ns,
     nr: s.nr,
     pn: s.pn,
-    skipped: new Map([...s.skipped].map(([k, v]) => [k, copy(v)])),
     ad: copy(s.ad),
   };
 }
 
 function wipeState(s: RatchetState): void {
   wipe(s.rootKey, s.dhs.privateKey, s.cks, s.ckr);
-  for (const mk of s.skipped.values()) wipe(mk);
-  s.skipped.clear();
 }
-
-const skippedId = (dh: Uint8Array, n: number): string => `${toHex(dh)}:${n}`;
 
 /* ------------------------------------------------------------------ */
 /* Ratchet steps (all operate on a private copy of the state)          */
@@ -172,23 +157,6 @@ async function dhRatchetStep(s: RatchetState, newRemote: Uint8Array): Promise<vo
   s.cks = send.chainKey;
 }
 
-async function skipMessageKeys(s: RatchetState, until: number): Promise<void> {
-  if (!s.ckr || until <= s.nr) return;
-  if (until - s.nr > MAX_SKIP) throw new TooManySkippedError();
-  while (s.nr < until) {
-    const step = await kdfChain(s.ckr);
-    wipe(s.ckr);
-    s.ckr = step.chainKey;
-    s.skipped.set(skippedId(s.dhr, s.nr), step.messageKey);
-    s.nr++;
-  }
-  while (s.skipped.size > MAX_STORED_SKIPPED) {
-    const oldest = s.skipped.keys().next().value as string;
-    wipe(s.skipped.get(oldest));
-    s.skipped.delete(oldest);
-  }
-}
-
 async function encryptStep(s: RatchetState, plaintext: Uint8Array): Promise<Uint8Array> {
   if (plaintext.length > MAX_PLAINTEXT_BYTES) throw new RangeError("plaintext too large");
   if (!s.cks) throw new StateError("no sending chain");
@@ -213,24 +181,14 @@ async function decryptStep(s: RatchetState, packet: Uint8Array): Promise<Uint8Ar
   const { header, headerBytes, nonce, ciphertext } = decodePacket(packet);
   const ad = buildAssociatedData(s.ad, headerBytes);
 
-  // Out-of-order message whose key we saved earlier.
-  const id = skippedId(header.dhPublic, header.n);
-  const saved = s.skipped.get(id);
-  if (saved) {
-    const plaintext = await openMessage(saved, nonce, ciphertext, ad);
-    wipe(saved);
-    s.skipped.delete(id);
-    return plaintext;
-  }
-
-  // New ratchet key from the peer: finish the old receiving chain, then take a DH step.
-  if (!bytesEqual(header.dhPublic, s.dhr)) {
-    await skipMessageKeys(s, header.pn);
+  // New ratchet key from the peer (or first message received by responder): take a DH step.
+  if (!s.dhr || !bytesEqual(header.dhPublic, s.dhr)) {
+    if (header.n !== 0) throw new StateError("out-of-order message not supported");
     await dhRatchetStep(s, header.dhPublic);
   }
 
   if (header.n < s.nr) throw new ReplayError();
-  await skipMessageKeys(s, header.n);
+  if (header.n > s.nr) throw new StateError("out-of-order message not supported");
   if (!s.ckr) throw new StateError("no receiving chain");
 
   const step = await kdfChain(s.ckr);
@@ -249,8 +207,8 @@ async function decryptStep(s: RatchetState, packet: Uint8Array): Promise<Uint8Ar
 /* ------------------------------------------------------------------ */
 
 /**
- * What B's handshake must hand over once both sides are authenticated and the keys are confirmed.
- * The ownKeyPair private key is CONSUMED (zeroed) by the init functions.
+- What B's handshake must hand over once both sides are authenticated and the keys are confirmed.
+- The ownKeyPair private key is CONSUMED (zeroed) by the init functions.
  */
 export interface RatchetInit {
   /** 32-byte secret derived by the handshake (X25519 + HKDF). Becomes the first root key. */
@@ -268,13 +226,12 @@ export interface RatchetSnapshot {
   rootKey: string;
   dhsPublic: string;
   dhsPrivate: string;
-  dhr: string;
+  dhr: string | null;
   cks: string | null;
   ckr: string | null;
   ns: number;
   nr: number;
   pn: number;
-  skipped: Array<[string, string]>;
   ad: string;
 }
 
@@ -297,24 +254,24 @@ export class DoubleRatchet {
   }
 
   /**
-   * The side that starts the conversation. Both sides can send immediately after their init.
-   * Alice: chain keys come from DH(own handshake key, peer handshake key); her handshake key stays
-   * her ratchet key until the first reply arrives.
+- The side that starts the conversation. Generates a fresh ratchet key pair, performs DH with
+- the responder's handshake ephemeral public key to derive the first root and sending chain keys,
+- and sends first.
    */
   static async initiator(init: RatchetInit): Promise<DoubleRatchet> {
     checkInit(init);
-    const dh = await diffieHellman(init.ownKeyPair.privateKey, init.remotePublicKey);
+    const fresh = await generateKeyPair();
+    const dh = await diffieHellman(fresh.privateKey, init.remotePublicKey);
     const first = await kdfRoot(init.sharedSecret, dh);
     const state: RatchetState = {
       rootKey: first.rootKey,
-      dhs: { publicKey: copy(init.ownKeyPair.publicKey), privateKey: copy(init.ownKeyPair.privateKey) },
+      dhs: fresh,
       dhr: copy(init.remotePublicKey),
       cks: first.chainKey,
       ckr: null,
       ns: 0,
       nr: 0,
       pn: 0,
-      skipped: new Map(),
       ad: copy(init.associatedData),
     };
     wipe(dh, init.ownKeyPair.privateKey);
@@ -322,29 +279,23 @@ export class DoubleRatchet {
   }
 
   /**
-   * The side that answers. It derives the same first chain as the initiator (as its receiving chain),
-   * then immediately takes a DH step with a fresh key so it can send without waiting.
+- The side that answers. Keeps its handshake ephemeral key pair as its first ratchet key pair
+- with no DHr or chain keys yet; the first incoming message triggers a DH ratchet step.
    */
   static async responder(init: RatchetInit): Promise<DoubleRatchet> {
     checkInit(init);
-    const dh = await diffieHellman(init.ownKeyPair.privateKey, init.remotePublicKey);
-    const first = await kdfRoot(init.sharedSecret, dh);
-    const fresh = await generateKeyPair();
-    const dh2 = await diffieHellman(fresh.privateKey, init.remotePublicKey);
-    const second = await kdfRoot(first.rootKey, dh2);
     const state: RatchetState = {
-      rootKey: second.rootKey,
-      dhs: fresh,
-      dhr: copy(init.remotePublicKey),
-      cks: second.chainKey,
-      ckr: first.chainKey,
+      rootKey: copy(init.sharedSecret),
+      dhs: { publicKey: copy(init.ownKeyPair.publicKey), privateKey: copy(init.ownKeyPair.privateKey) },
+      dhr: null,
+      cks: null,
+      ckr: null,
       ns: 0,
       nr: 0,
       pn: 0,
-      skipped: new Map(),
       ad: copy(init.associatedData),
     };
-    wipe(dh, dh2, first.rootKey, init.ownKeyPair.privateKey);
+    wipe(init.ownKeyPair.privateKey);
     return new DoubleRatchet(state);
   }
 
@@ -377,9 +328,9 @@ export class DoubleRatchet {
   }
 
   /**
-   * Returns the plaintext of an authentic, fresh packet. For anything else it throws
-   * (PacketFormatError, AuthenticationError, ReplayError, TooManySkippedError)
-   * and the ratchet state is left exactly as it was.
+- Returns the plaintext of an authentic, fresh packet. For anything else it throws
+- (PacketFormatError, AuthenticationError, ReplayError, StateError)
+- and the ratchet state is left exactly as it was.
    */
   decrypt(packet: Uint8Array): Promise<Uint8Array> {
     return this.enqueue(async () => {
@@ -404,13 +355,12 @@ export class DoubleRatchet {
         rootKey: toBase64(s.rootKey),
         dhsPublic: toBase64(s.dhs.publicKey),
         dhsPrivate: toBase64(s.dhs.privateKey),
-        dhr: toBase64(s.dhr),
+        dhr: s.dhr && toBase64(s.dhr),
         cks: s.cks && toBase64(s.cks),
         ckr: s.ckr && toBase64(s.ckr),
         ns: s.ns,
         nr: s.nr,
         pn: s.pn,
-        skipped: [...s.skipped].map(([k, v]): [string, string] => [k, toBase64(v)]),
         ad: toBase64(s.ad),
       };
     });
@@ -481,26 +431,15 @@ async function parseSnapshot(data: unknown): Promise<RatchetState> {
   const ad = b64Field(o, "ad");
   if (ad.length === 0 || ad.length > MAX_AD_LEN) bad("ad");
 
-  const rawSkipped = o.skipped;
-  if (!Array.isArray(rawSkipped) || rawSkipped.length > MAX_STORED_SKIPPED) bad("skipped");
-  const skipped = new Map<string, Uint8Array>();
-  for (const entry of rawSkipped) {
-    if (!Array.isArray(entry) || entry.length !== 2) bad("skipped entry");
-    const [id, key] = entry as [unknown, unknown];
-    if (typeof id !== "string" || !/^[0-9a-f]{64}:\d{1,10}$/.test(id)) bad("skipped id");
-    skipped.set(id, b64Field({ k: key }, "k", KEY_LEN));
-  }
-
   const state: RatchetState = {
     rootKey: b64Field(o, "rootKey", KEY_LEN),
     dhs,
-    dhr: b64Field(o, "dhr", DH_PUBLIC_LEN),
+    dhr: o.dhr === null ? null : b64Field(o, "dhr", DH_PUBLIC_LEN),
     cks: optionalKey(o, "cks"),
     ckr: optionalKey(o, "ckr"),
     ns: counterField(o, "ns"),
     nr: counterField(o, "nr"),
     pn: counterField(o, "pn"),
-    skipped,
     ad,
   };
   return state;
@@ -523,9 +462,9 @@ function stateAd(context: string): Uint8Array {
 }
 
 /**
- * Encrypts and authenticates a snapshot. `context` (e.g. `${userId}:${conversationId}`) is bound
- * into the tag, so a blob copied to another conversation does not open.
- * Note: this detects modification and swapping, but not rollback to an older valid blob.
+- Encrypts and authenticates a snapshot. `context` (e.g. `${userId}:${conversationId}`) is bound
+- into the tag, so a blob copied to another conversation does not open.
+- Note: this detects modification and swapping, but not rollback to an older valid blob.
  */
 export async function sealState(snapshot: RatchetSnapshot, key: CryptoKey, context: string): Promise<string> {
   const iv = (
