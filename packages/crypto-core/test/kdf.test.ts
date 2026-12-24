@@ -2,6 +2,7 @@
  * Owner: C
  * Tests for KDF_RK, KDF_CK, and message key material derivation.
  */
+import { describe, it } from "vitest";
 import { bytesEqual, concat, fromBase64, kdfChain, kdfMessage, kdfRoot, toBase64, toHex, wipe } from "../src/kdf.ts";
 
 const webCrypto = (
@@ -12,20 +13,6 @@ const webCrypto = (
 
 const rand = (n: number): Uint8Array => webCrypto.getRandomValues(new Uint8Array(n));
 const info = (s: string): Uint8Array => new TextEncoder().encode(s);
-
-const tests: Array<{ name: string; fn: () => void | Promise<void> }> = [];
-let currentSuite = "";
-
-function describe(name: string, fn: () => void): void {
-  const prev = currentSuite;
-  currentSuite = prev ? `${prev} > ${name}` : name;
-  fn();
-  currentSuite = prev;
-}
-
-function it(name: string, fn: () => void | Promise<void>): void {
-  tests.push({ name: `${currentSuite} > ${name}`, fn });
-}
 
 function deepEqualBytes(a: unknown, b: unknown): boolean {
   if (a instanceof Uint8Array && b instanceof Uint8Array) return bytesEqual(a, b);
@@ -167,38 +154,3 @@ describe("byte helpers", () => {
     assert.deepEqual(a, Uint8Array.of(0, 0));
   });
 });
-const out = (
-  globalThis as unknown as {
-    console: { log: (...args: unknown[]) => void; error: (...args: unknown[]) => void };
-  }
-).console;
-void (async () => {
-  let passed = 0;
-  let failed = 0;
-  for (const t of tests) {
-    try {
-      await t.fn();
-      passed++;
-      out.log(`PASS: ${t.name}`);
-    } catch (err) {
-      failed++;
-      out.error(`FAIL: ${t.name}:`, err);
-    }
-  }
-  out.log(`\n${passed} passed, ${failed} failed`);
-})();
-void (async () => {
-  let passed = 0;
-  let failed = 0;
-  for (const t of tests) {
-    try {
-      await t.fn();
-      passed++;
-      out.log(`PASS: ${t.name}`);
-    } catch (err) {
-      failed++;
-      out.error(`FAIL: ${t.name}:`, err);
-    }
-  }
-  out.log(`\n${passed} passed, ${failed} failed`);
-})();
