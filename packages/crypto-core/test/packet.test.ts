@@ -1,3 +1,4 @@
+import { describe, it } from "vitest";
 import { bytesEqual } from "../src/kdf.js";
 import {
   AuthenticationError,
@@ -20,16 +21,6 @@ const webCrypto = (
     crypto: { getRandomValues: <T extends ArrayBufferView>(array: T) => T };
   }
 ).crypto;
-
-const describe = (_name: string, fn: () => void) => fn();
-
-const it = (name: string, fn: () => void | Promise<void>) => {
-  void Promise.resolve()
-    .then(fn)
-    .catch((err) => {
-      throw new Error(`FAIL [${name}]: ${String(err)}`);
-    });
-};
 
 function deepEqualValues(a: unknown, b: unknown): boolean {
   if (a instanceof Uint8Array && b instanceof Uint8Array) return bytesEqual(a, b);
