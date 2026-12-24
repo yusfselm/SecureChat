@@ -87,7 +87,18 @@ sets `from` itself.
 
 - One active attempt per conversation, identified by sessionId. Messages for other sessionIds, duplicates and out-of-sequence messages are rejected.
 - Initiator: established after verifying msg 2 and sending msg 3. Responder: after verifying msg 3.
-- Delete `dh`, `confirmKey`, initiator's `EK_I` private key and nonces after use. Responder keeps `EK_R` as its first ratchet key pair.
+- Both sides use only the peer key from `PeerKeyStore.verifiedKey()`. No verified key → no handshake. If the verified key changes during the attempt, the attempt stops.
+- Delete `dh` and `confirmKey` after use and the initiator's `EK_I` private key when the attempt ends (nonces are public values). Responder keeps `EK_R` as its first ratchet key pair. On failure, all secrets of the attempt are wiped.
+- Errors (`HandshakeError.code`, implemented in `crypto-core/src/handshake.ts`):
+
+| Code | Meaning | Effect on the attempt |
+| --- | --- | --- |
+| `not-verified` | peer's fingerprint not verified yet | not started |
+| `key-changed` | peer's verified identity key changed | failed, re-verify |
+| `invalid` | wrong version, algorithms, identities, sizes or ephemeral key | failed |
+| `bad-signature` | transcript signature invalid (key substitution / tampering) | failed |
+| `bad-confirmation` | key-confirmation HMAC invalid | failed |
+| `stale` | other sessionId, duplicate, or wrong state | ignored, active attempt unchanged |
 
 ## 5. Double Ratchet (owner: C)
 

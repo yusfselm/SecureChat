@@ -1,5 +1,5 @@
 -- Owner: A
--- DRAFT schema. The server stores ONLY: accounts, password hashes, sessions, identity PUBLIC keys,
+-- The server stores ONLY: accounts, password hashes, sessions, identity PUBLIC keys,
 -- conversation membership and ENCRYPTED messages. Never plaintext or private keys (PDF §2).
 
 CREATE TABLE IF NOT EXISTS users (
@@ -10,11 +10,14 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
-  id         TEXT    PRIMARY KEY,           -- random token (store a hash of it, not the raw value)
+  id         TEXT    PRIMARY KEY,           -- SHA-256 hash of the random session token
   user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS sessions_user_id_idx ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS sessions_expires_at_idx ON sessions(expires_at);
 
 CREATE TABLE IF NOT EXISTS identity_keys (
   user_id      INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -27,6 +30,7 @@ CREATE TABLE IF NOT EXISTS conversations (
   user_a     INTEGER NOT NULL REFERENCES users(id),
   user_b     INTEGER NOT NULL REFERENCES users(id),
   created_at INTEGER NOT NULL,
+  CHECK (user_a != user_b),
   UNIQUE (user_a, user_b)
 );
 
@@ -38,3 +42,6 @@ CREATE TABLE IF NOT EXISTS messages (
   ciphertext      BLOB    NOT NULL,
   created_at      INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS messages_conversation_created_idx
+  ON messages(conversation_id, created_at, id);
