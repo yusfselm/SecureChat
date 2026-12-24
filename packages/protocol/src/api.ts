@@ -4,7 +4,6 @@
  * The sender is ALWAYS taken from the session cookie on the server, never from these bodies.
  */
 
-/** TODO: agree on the final error codes and whether validation details are needed. */
 export type ApiErrorCode =
   | "validation_error"
   | "unauthorized"
@@ -15,10 +14,12 @@ export type ApiErrorCode =
   | "internal_error";
 
 export interface ApiErrorResponse {
-  error: {
-    code: ApiErrorCode;
-    message: string;
-  };
+  error: ApiError;
+}
+
+export interface ApiError {
+  code: ApiErrorCode;
+  message: string;
 }
 
 export interface RegisterRequest {
@@ -64,6 +65,10 @@ export interface PublishIdentityKeyRequest {
   identityPublicKey: string; // base64, Ed25519
 }
 
+export interface PublishIdentityKeyResponse {
+  ok: true;
+}
+
 export interface IdentityKeyResponse {
   username: string;
   identityPublicKey: string; // base64 – NOT trusted until the user verifies the fingerprint
@@ -78,4 +83,28 @@ export interface ConversationResponse {
   participants: [string, string];
 }
 
-/** TODO: agree with Track C on the REST representation for encrypted message records. */
+/** Wire representation of the authenticated ratchet header. */
+export interface EncryptedMessageHeader {
+  version: string;
+  conversationId: string;
+  sessionId: string;
+  senderId: string;
+  receiverId: string;
+  ratchetPublicKey: string;
+  previousChainLength: number;
+  messageNumber: number;
+}
+
+export interface EncryptedMessageRecord {
+  id: number;
+  conversationId: string;
+  sender: string;
+  header: EncryptedMessageHeader;
+  ciphertext: string;
+  createdAt: number;
+}
+
+export interface ConversationMessagesResponse {
+  conversationId: string;
+  messages: EncryptedMessageRecord[];
+}
