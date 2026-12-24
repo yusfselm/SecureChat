@@ -1,3 +1,4 @@
+import { describe, it } from "vitest";
 import {
   DoubleRatchet,
   ReplayError,
@@ -15,26 +16,6 @@ const webCrypto = (
     crypto: { getRandomValues: <T extends ArrayBufferView>(array: T) => T };
   }
 ).crypto;
-
-const out = (
-  globalThis as unknown as {
-    console: { log: (...args: unknown[]) => void; error: (...args: unknown[]) => void };
-  }
-).console;
-
-const tests: Array<{ name: string; fn: () => void | Promise<void> }> = [];
-let currentSuite = "";
-
-function describe(name: string, fn: () => void): void {
-  const prev = currentSuite;
-  currentSuite = prev ? `${prev} > ${name}` : name;
-  fn();
-  currentSuite = prev;
-}
-
-function it(name: string, fn: () => void | Promise<void>): void {
-  tests.push({ name: `${currentSuite} > ${name}`, fn });
-}
 
 function deepEqualValues(a: unknown, b: unknown): boolean {
   if (a instanceof Uint8Array && b instanceof Uint8Array) return bytesEqual(a, b);
@@ -392,19 +373,3 @@ describe("snapshot, restore and sealed storage", () => {
     await assert.rejects(openState("not base64!", key, "alice:conv1"), StateError);
   });
 });
-
-void (async () => {
-  let passed = 0;
-  let failed = 0;
-  for (const t of tests) {
-    try {
-      await t.fn();
-      passed++;
-      out.log(`PASS: ${t.name}`);
-    } catch (err) {
-      failed++;
-      out.error(`FAIL: ${t.name}:`, err);
-    }
-  }
-  out.log(`\n${passed} passed, ${failed} failed`);
-})();
