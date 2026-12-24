@@ -29,10 +29,14 @@ function isValidPassword(password: string): boolean {
 }
 
 export const registerAuthRoutes: FastifyPluginAsync = async (app) => {
-  await app.register(fastifyCookie);
-  await app.register(fastifyRateLimit, {
-    global: false,
-  });
+  if (!app.hasRequestDecorator("cookies")) {
+    await app.register(fastifyCookie);
+  }
+  if (!app.hasDecorator("createRateLimit")) {
+    await app.register(fastifyRateLimit, {
+      global: false,
+    });
+  }
 
   app.post<{ Body: RegisterRequest }>(
     "/api/register",
