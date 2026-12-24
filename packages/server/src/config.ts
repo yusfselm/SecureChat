@@ -62,7 +62,7 @@ export const config = {
     parallelism: positiveIntegerEnv("ARGON2_PARALLELISM", 1),
   },
 
-  // TODO: confirm lifetime and cookie policy with the team/deployment environment.
+  // 8-hour default; deployment environments can override it.
   sessionTtlSeconds: positiveIntegerEnv("SESSION_TTL_SECONDS", 60 * 60 * 8),
   sessionCookie: {
     name: process.env.SESSION_COOKIE_NAME ?? "securechat_session",
@@ -71,7 +71,7 @@ export const config = {
     secure: process.env.NODE_ENV === "production",
   },
 
-  // TODO: tune limits after considering shared IPs and the deployment's abuse controls.
+  // Abuse-control defaults; deployments can tune these behind a shared-IP-aware proxy.
   loginRateLimit: {
     max: positiveIntegerEnv("LOGIN_RATE_LIMIT_MAX", 5),
     timeWindow: positiveIntegerEnv("LOGIN_RATE_LIMIT_WINDOW_MS", 60_000),
