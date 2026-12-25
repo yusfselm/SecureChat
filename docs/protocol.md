@@ -86,6 +86,7 @@ sets `from` itself.
 ### 4.4 State rules
 
 - One active attempt per conversation, identified by sessionId. Messages for other sessionIds, duplicates and out-of-sequence messages are rejected.
+- An unfinished attempt is dropped and its secrets wiped after 15 seconds. A new `handshake_init` (unused sessionId) from the same peer replaces that peer's unfinished attempt. If both users start at the same time, the attempt of the smaller user id wins.
 - Initiator: established after verifying msg 2 and sending msg 3. Responder: after verifying msg 3.
 - Both sides use only the peer key from `PeerKeyStore.verifiedKey()`. No verified key → no handshake. If the verified key changes during the attempt, the attempt stops.
 - Delete `dh` and `confirmKey` after use and the initiator's `EK_I` private key when the attempt ends (nonces are public values). Responder keeps `EK_R` as its first ratchet key pair. On failure, all secrets of the attempt are wiped.

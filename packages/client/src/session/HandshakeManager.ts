@@ -7,6 +7,8 @@
  *  - remembers session ids it already answered, so a replayed handshake_init is not answered again
  *  - takes the sender from the server's `from` field (set from the authenticated session)
  *  - aborts the active attempt and raises a warning when the peer's identity key changes
+ *  - never gets stuck: an attempt that is not finished in time is dropped, and a peer that
+ *    starts again (new session id) replaces its own unfinished attempt
  *
  * Everything lives in memory only. No browser APIs, so it runs unchanged in the experiments.
  * SessionManager.ts (shared with C) creates one HandshakeManager, passes the sockets `send`
@@ -47,8 +49,8 @@ import type {
 export interface HandshakeWarning {
   conversationId: string;
   peerId: string;
-  /** Handshake error code, or "key-changed" / "malformed" for problems found by this layer. */
-  code: HandshakeErrorCode | "malformed";
+  /** Handshake error code, or "malformed" / "timeout" for problems found by this layer. */
+  code: HandshakeErrorCode | "malformed" | "timeout";
   message: string;
 }
 
@@ -62,11 +64,17 @@ export interface HandshakeManagerOptions {
   send: (message: ClientToServer) => void;
   onEstablished: (result: HandshakeResult) => void;
   onWarning: (warning: HandshakeWarning) => void;
+  /** Unfinished attempts are dropped after this time. Default: 15 seconds. */
+  timeoutMs?: number;
 }
 
-type Attempt =
+const DEFAULT_TIMEOUT_MS = 15_000;
+
+type AttemptState =
   | { role: "initiator"; peerId: string; state: InitiatorState }
   | { role: "responder"; peerId: string; state: ResponderState };
+
+type Attempt = AttemptState & { timer: ReturnType<typeof setTimeout> };
 
 // ---- wire <-> bytes ---------------------------------------------------------------------------
 
@@ -178,12 +186,15 @@ export class HandshakeManager {
     this.opts.peers.markVerified(peerId, keyTheUserSaw);
   }
 
-  /** Start a handshake as initiator. Refuses if the peer is not verified. */
+  /**
+   * Start a handshake as initiator. Refuses if the peer is not verified, or while we are
+   * answering the peer's handshake. Our own unfinished attempt is replaced (user pressed again).
+   */
   start(conversationId: string, peerId: string): boolean {
-    if (this.attempts.has(conversationId)) return false; // one active attempt per conversation
+    if (this.attempts.get(conversationId)?.role === "responder") return false;
     try {
       const { state, message } = startHandshake(this.context(conversationId), peerId);
-      this.attempts.set(conversationId, { role: "initiator", peerId, state });
+      this.begin(conversationId, { role: "initiator", peerId, state });
       this.opts.send({ type: "handshake_init", conversationId, payload: initToWire(message) });
       return true;
     } catch (err) {
@@ -194,6 +205,7 @@ export class HandshakeManager {
 
   /** Feed every message received from the server. Non-handshake messages are ignored. */
   handleServerMessage(msg: ServerToClient): void {
+    if ("from" in msg && msg.from === this.opts.selfId) return; // the relay echoes our own messages
     switch (msg.type) {
       case "handshake_init":
         return this.onInit(msg.conversationId, msg.from, msg.payload);
@@ -222,14 +234,19 @@ export class HandshakeManager {
       return this.warn(conversationId, from, "malformed", "handshake_init could not be decoded");
     }
 
-    // One active attempt per conversation; a replayed init of an old session is never answered.
+    // A replayed init of a session we already answered is never answered again.
     const sessionHex = toHex(message.sessionId);
-    if (this.attempts.has(conversationId) || this.answeredSessions.has(sessionHex)) return; // stale
+    if (this.answeredSessions.has(sessionHex)) return; // stale
+
+    // Both users started at the same time: the attempt of the smaller user id wins on both sides.
+    const active = this.attempts.get(conversationId);
+    if (active?.role === "initiator" && this.opts.selfId < from) return;
 
     try {
       const { state, message: reply } = handleInit(this.context(conversationId), from, message);
       this.answeredSessions.add(sessionHex);
-      this.attempts.set(conversationId, { role: "responder", peerId: from, state });
+      // Replaces an unfinished attempt: the peer has given up on it and started again.
+      this.begin(conversationId, { role: "responder", peerId: from, state });
       this.opts.send({ type: "handshake_response", conversationId, payload: responseToWire(reply) });
     } catch (err) {
       this.report(conversationId, from, err);
@@ -241,7 +258,7 @@ export class HandshakeManager {
     if (!attempt || attempt.role !== "initiator" || attempt.peerId !== from) return; // stale
     try {
       const { message, result } = handleResponse(attempt.state, responseFromWire(payload));
-      this.attempts.delete(conversationId);
+      this.forget(conversationId);
       this.opts.send({ type: "handshake_finish", conversationId, payload: finishToWire(message) });
       this.opts.onEstablished(result);
     } catch (err) {
@@ -254,7 +271,7 @@ export class HandshakeManager {
     if (!attempt || attempt.role !== "responder" || attempt.peerId !== from) return; // stale
     try {
       const result = handleFinish(attempt.state, finishFromWire(payload));
-      this.attempts.delete(conversationId);
+      this.forget(conversationId);
       this.opts.onEstablished(result);
     } catch (err) {
       this.finishFailedAttempt(conversationId, attempt, err);
@@ -278,6 +295,24 @@ export class HandshakeManager {
     this.report(conversationId, attempt.peerId, err);
   }
 
+  /** Make this the active attempt of the conversation (at most one) and start its timer. */
+  private begin(conversationId: string, attempt: AttemptState): void {
+    this.abort(conversationId);
+    const timer = setTimeout(() => {
+      this.abort(conversationId);
+      this.warn(conversationId, attempt.peerId, "timeout", `${attempt.peerId} did not finish the key exchange`);
+    }, this.opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    this.attempts.set(conversationId, { ...attempt, timer });
+  }
+
+  /** Remove a finished attempt. Its keys now belong to the HandshakeResult, so nothing is wiped. */
+  private forget(conversationId: string): void {
+    const attempt = this.attempts.get(conversationId);
+    if (attempt) clearTimeout(attempt.timer);
+    this.attempts.delete(conversationId);
+  }
+
+  /** Drop an unfinished attempt and wipe its secrets. */
   private abort(conversationId: string): void {
     const attempt = this.attempts.get(conversationId);
     if (!attempt) return;
@@ -288,7 +323,7 @@ export class HandshakeManager {
       attempt.state.rootKey.fill(0);
       attempt.state.ephemeral.privateKey.fill(0);
     }
-    this.attempts.delete(conversationId);
+    this.forget(conversationId);
   }
 
   private report(conversationId: string, peerId: string, err: unknown): void {
